@@ -1,0 +1,296 @@
+% -*- coding: utf-8 -*-
+% 4章 Method
+
+\section{提案手法}
+\label{sec:method}
+
+本章では、Pokemon TCGに適用するMuZeroベースの強化学習システムの詳細を述べる。
+まずMuZeroの概要を説明し、次にネットワーク構造、学習アルゴリズム、
+MCTSの実装詳細について述べる。
+
+\subsection{MuZeroの概要}
+\label{sec:method:muzero}
+
+MuZero\cite{schrittwieser2020mastering}は、環境のダイナミクスを学習することで
+完全な環境シミュレータを必要とせずにMCTSを実行できる手法である。
+しかし、Pokemon TCGのような複雑なルールを持つカードゲームでは、
+ダイナミクスネットワークの学習が困難である。
+
+本研究では、MuZeroの枠組みを採用しつつも、
+MCTSシミュレーション時には実際のゲームシミュレータを使用する
+ハイブリッドアプローチを採用する。
+これはAlphaZero\cite{silver2018general}に近いが、
+観測のエンコーディングと価値推定にはMuZero形式のネットワークを使用する。
+
+\subsubsection{三つのネットワーク}
+
+MuZeroは以下の3つのネットワークで構成される：
+
+\begin{enumerate}
+    \item \textbf{表現ネットワーク $h_\theta$}: 観測$o_t$を潜在状態$s^0$に変換
+    \begin{equation}
+        s^0 = h_\theta(o_t)
+    \end{equation}
+
+    \item \textbf{ダイナミクスネットワーク $g_\theta$}: 潜在状態と行動から次状態と報酬を予測
+    \begin{equation}
+        s^{k+1}, r^{k+1} = g_\theta(s^k, a^{k+1})
+    \end{equation}
+
+    \item \textbf{予測ネットワーク $f_\theta$}: 潜在状態から方策と価値を予測
+    \begin{equation}
+        \mathbf{p}^k, v^k = f_\theta(s^k)
+    \end{equation}
+\end{enumerate}
+
+本実装では、ダイナミクスネットワークの報酬予測は学習させず（$\lambda_r = 0$）、
+シミュレータベースのMCTSで環境遷移を処理する。
+
+\subsection{ネットワーク構造}
+\label{sec:method:network}
+
+\subsubsection{Transformerエンコーダ}
+
+観測をトークン列として扱うため、表現ネットワークにTransformerエンコーダを採用する。
+表\ref{tab:network_config}に主要なハイパーパラメータを示す。
+
+\begin{table}[t]
+    \centering
+    \caption{ネットワーク構成}
+    \label{tab:network_config}
+    \begin{tabular}{lc}
+        \toprule
+        パラメータ & 値 \\
+        \midrule
+        埋め込み次元 ($d_{\text{model}}$) & 128 \\
+        Transformerレイヤー数 & 3 \\
+        アテンションヘッド数 & 4 \\
+        最大系列長 & 256 \\
+        語彙サイズ & 310 \\
+        ドロップアウト率 & 0.1 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsubsection{表現ネットワークの詳細}
+
+表現ネットワーク$h_\theta$は以下の構成を持つ：
+
+\begin{enumerate}
+    \item \textbf{トークン埋め込み}: 各トークンIDを$d_{\text{model}}$次元に埋め込む
+    \item \textbf{位置埋め込み}: 学習可能な位置埋め込みを加算
+    \item \textbf{CLSトークン}: 系列先頭に特殊トークンを追加し、集約表現として使用
+    \item \textbf{Transformerエンコーダ}: 自己注意機構による文脈エンコーディング
+    \item \textbf{L2正規化}: 潜在状態を単位球面上に正規化
+\end{enumerate}
+
+CLSトークンの出力を潜在状態$s$として使用することで、
+可変長の入力系列を固定長の表現に変換する。
+
+\subsubsection{予測ネットワーク}
+
+方策ヘッドと価値ヘッドはそれぞれ独立した多層パーセプトロン（MLP）で構成される：
+
+\textbf{方策ヘッド}:
+\begin{equation}
+    \mathbf{p} = \text{softmax}(\text{MLP}_\pi(s))
+\end{equation}
+ここで$\text{MLP}_\pi$は$d_{\text{model}} \to d_{\text{model}} \to 256$の2層MLPである。
+
+\textbf{価値ヘッド}:
+\begin{equation}
+    v = \tanh(\text{MLP}_v(s))
+\end{equation}
+ここで$\text{MLP}_v$は$d_{\text{model}} \to d_{\text{model}} \to 64 \to 1$の3層MLPである。
+価値の崩壊を防ぐため、中間層でも十分な次元を維持する設計とした。
+
+\subsection{学習アルゴリズム}
+\label{sec:method:training}
+
+\subsubsection{自己対戦データ生成}
+
+学習データは自己対戦（Self-Play）により生成する。
+各ゲームで、両プレイヤーが同一のニューラルネットワーク重みを使用してMCTSで行動を選択する。
+生成されるデータは以下の形式である：
+
+\begin{equation}
+    \mathcal{D} = \{(o_t, \pi_t, z_t)\}_{t=1}^T
+\end{equation}
+
+ここで：
+\begin{itemize}
+    \item $o_t$: 時刻$t$における観測（トークン列）
+    \item $\pi_t$: MCTSの訪問回数に基づく方策
+    \item $z_t$: ゲーム結果（勝利$+1$、敗北$-1$）
+\end{itemize}
+
+\subsubsection{損失関数}
+
+ネットワークは以下の損失関数で学習される：
+
+\begin{equation}
+    \mathcal{L}(\theta) = \lambda_v \mathcal{L}_v + \lambda_\pi \mathcal{L}_\pi + \lambda_r \mathcal{L}_r
+\end{equation}
+
+\textbf{価値損失}（MSE）:
+\begin{equation}
+    \mathcal{L}_v = \frac{1}{N}\sum_{i=1}^N (v_i - z_i)^2
+\end{equation}
+
+\textbf{方策損失}（クロスエントロピー）:
+\begin{equation}
+    \mathcal{L}_\pi = -\frac{1}{N}\sum_{i=1}^N \sum_{a} \pi_i(a) \log p_i(a)
+\end{equation}
+
+本実装では$\lambda_v = 1.0$、$\lambda_\pi = 1.0$、$\lambda_r = 0.0$とし、
+報酬予測は学習しない（シミュレータベースのため）。
+
+\subsubsection{学習の安定化}
+
+学習の安定性のため、以下の手法を適用する：
+
+\begin{enumerate}
+    \item \textbf{ターゲットネットワーク}: 価値推定の安定化のため、
+          100ステップごとにターゲットネットワークを更新
+    \item \textbf{学習率スケジューリング}: Warmup付きの学習率スケジュール
+          （1000ステップでウォームアップ後、最大$5 \times 10^{-4}$）
+    \item \textbf{自動混合精度（AMP）}: bfloat16による高速化と数値安定性の両立
+    \item \textbf{勾配クリッピング}: 勾配ノルムの上限を設定
+\end{enumerate}
+
+\subsubsection{カリキュラム学習}
+
+学習効率向上のため、段階的にMCTSシミュレーション数を増加させる
+カリキュラム学習を採用する：
+
+\begin{table}[t]
+    \centering
+    \caption{カリキュラム学習のフェーズ}
+    \label{tab:curriculum}
+    \begin{tabular}{lccc}
+        \toprule
+        フェーズ & MCTSシミュレーション数 & 最大ターン数 & 学習率 \\
+        \midrule
+        Phase 1 & 10 & 60 & $1 \times 10^{-3}$ \\
+        Phase 2 & 30 & 90 & $3 \times 10^{-4}$ \\
+        Phase 3 & 50 & 120 & $1 \times 10^{-4}$ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+各フェーズの移行は、前フェーズのベースラインAIに対して
+統計的に有意な勝率向上（$p < 0.05$）を達成した時点で行う。
+
+\subsection{モンテカルロ木探索}
+\label{sec:method:mcts}
+
+\subsubsection{PUCT選択}
+
+MCTSのノード選択にはPUCT（Polynomial Upper Confidence Trees）を使用する：
+
+\begin{equation}
+    a^* = \argmax_a \left[ Q(s,a) + c(s) \cdot P(s,a) \cdot \frac{\sqrt{\sum_b N(s,b)}}{1 + N(s,a)} \right]
+\end{equation}
+
+ここで：
+\begin{itemize}
+    \item $Q(s,a)$: 行動価値の推定値（平均バックアップ値）
+    \item $P(s,a)$: 事前確率（ニューラルネットワークの出力）
+    \item $N(s,a)$: 訪問回数
+    \item $c(s) = \log\frac{N_{\text{parent}} + c_{\text{base}} + 1}{c_{\text{base}}} + c_{\text{init}}$
+\end{itemize}
+
+本実装では$c_{\text{base}} = 19652$、$c_{\text{init}} = 1.25$を使用する。
+
+\subsubsection{Dirichletノイズ}
+
+探索の多様性を確保するため、ルートノードの事前確率にDirichletノイズを加える：
+
+\begin{equation}
+    P'(s, a) = (1 - \epsilon) \cdot P(s, a) + \epsilon \cdot \eta_a
+\end{equation}
+
+ここで$\eta \sim \text{Dir}(\alpha)$であり、本実装では$\alpha = 0.3$、$\epsilon = 0.25$を使用する。
+
+\subsubsection{シミュレータベース展開}
+
+不完全情報ゲームであるPokemon TCGに対応するため、
+MCTSの展開時には実際のゲームシミュレータを使用する。
+これにより、複雑なルール（進化条件、エネルギー要件、特殊効果など）を
+正確に処理できる。
+
+各シミュレーションでは：
+\begin{enumerate}
+    \item ゲーム状態のディープコピーを作成
+    \item 不完全情報の決定化（Determinization）を適用
+    \item シミュレータで行動を実行し、遷移を取得
+    \item ニューラルネットワークで葉ノードを評価
+    \item 価値をバックプロパゲーション
+\end{enumerate}
+
+\subsubsection{行動選択}
+
+学習時の行動選択には温度付きサンプリングを使用する：
+
+\begin{equation}
+    \pi(a) = \frac{N(s, a)^{1/\tau}}{\sum_b N(s, b)^{1/\tau}}
+\end{equation}
+
+\textbf{温度スケジュール}:
+本実装では、ゲーム内の進行に応じて温度を変化させるスケジュールを採用する。
+\begin{itemize}
+    \item ゲーム序盤（手数 $< 30$）: $\tau = 1.0$（探索促進）
+    \item ゲーム終盤（手数 $\geq 30$）: $\tau = 0.3$（exploitation重視）
+\end{itemize}
+評価時は$\tau = 0.1$を使用し、ほぼ決定論的に最良行動を選択する。
+
+\subsection{分散学習システム}
+\label{sec:method:distributed}
+
+効率的な学習のため、自己対戦と学習を分離した非同期アーキテクチャを採用する。
+
+\subsubsection{アーキテクチャ概要}
+
+\begin{itemize}
+    \item \textbf{自己対戦ワーカー}: CPUで並列実行（16プロセス）
+    \item \textbf{学習プロセス}: GPUで実行（1プロセス）
+    \item \textbf{リプレイバッファ}: ファイルシステム経由で共有
+\end{itemize}
+
+自己対戦ワーカーは定期的に最新の重みをロードし、
+生成したゲームデータをリプレイバッファに書き込む。
+学習プロセスはバッファからデータをサンプリングして学習を行う。
+
+\subsubsection{リプレイバッファ}
+
+リプレイバッファは以下の特性を持つ：
+\begin{itemize}
+    \item 最新300ファイル以上でのみ学習開始（学術的妥当性のため）
+    \item FIFO方式で古いデータを破棄
+    \item 各ファイルに設定ハッシュを付与し、異なる設定のデータを自動フィルタリング
+\end{itemize}
+
+\subsection{実装の詳細}
+\label{sec:method:implementation}
+
+表\ref{tab:implementation}に実装の詳細を示す。
+
+\begin{table}[t]
+    \centering
+    \caption{実装の詳細}
+    \label{tab:implementation}
+    \begin{tabular}{ll}
+        \toprule
+        項目 & 詳細 \\
+        \midrule
+        フレームワーク & PyTorch 2.x \\
+        自己対戦 & CPU 16並列（Ryzen 5950X） \\
+        学習 & GPU 1台（RTX 5060 Ti） \\
+        バッチサイズ & 64 \\
+        オプティマイザ & AdamW（weight decay $10^{-5}$） \\
+        リプレイバッファ & 300+ ファイル \\
+        評価間隔 & 300秒または指定ステップ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+

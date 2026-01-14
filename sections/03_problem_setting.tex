@@ -1,0 +1,215 @@
+% -*- coding: utf-8 -*-
+% 3章 Problem Setting
+
+\section{問題設定}
+\label{sec:problem}
+
+本章では、ポケモントレーディングカードゲーム（Pokemon TCG）を強化学習問題として形式化する。
+まずゲームの基本ルールを説明し、次に状態空間・行動空間の定義、
+最後に不完全情報ゲームとしての特性と本研究での対処法を述べる。
+
+\subsection{Pokemon TCGの概要}
+\label{sec:problem:rules}
+
+Pokemon TCGは2人対戦のターン制カードゲームである。
+各プレイヤーは事前に構築した60枚のデッキを使用して対戦を行う。
+
+\subsubsection{勝利条件}
+
+以下のいずれかの条件を満たしたプレイヤーが勝利となる：
+\begin{enumerate}
+    \item \textbf{サイド取得}: 相手のポケモンを倒すことでサイドカードを6枚すべて取得する
+    \item \textbf{全滅}: 相手の場のポケモンをすべて倒す（バトル場・ベンチ含む）
+    \item \textbf{デッキ切れ}: 相手のターン開始時に山札からカードを引けない状態にする
+\end{enumerate}
+
+\subsubsection{カードの種類}
+
+デッキは以下の3種類のカードで構成される：
+
+\begin{itemize}
+    \item \textbf{ポケモンカード}: バトルの主体。HP、技、弱点・抵抗力を持つ。
+          たねポケモン、1進化、2進化の段階がある。
+    \item \textbf{エネルギーカード}: ポケモンの技を使用するために必要。
+          基本エネルギー（単色）と特殊エネルギー（複数色や追加効果）がある。
+    \item \textbf{トレーナーズカード}: グッズ、サポート、スタジアムの3種に分類。
+          サポートは1ターンに1枚のみ使用可能。
+\end{itemize}
+
+\subsubsection{ターンの流れ}
+
+各ターンは以下の順序で進行する：
+\begin{enumerate}
+    \item \textbf{ドローフェイズ}: 山札から1枚引く（先攻1ターン目は引かない）
+    \item \textbf{メインフェイズ}: 以下の行動を任意の順序で実行可能
+    \begin{itemize}
+        \item たねポケモンをベンチに出す
+        \item ポケモンを進化させる
+        \item エネルギーを1枚つける（1ターンに1回）
+        \item トレーナーズカードを使用する
+        \item ポケモンを逃がす（にげるコスト分のエネルギーをトラッシュ）
+    \end{itemize}
+    \item \textbf{バトルフェイズ}: バトルポケモンの技を1つ使用する（任意）
+    \item \textbf{ターン終了}: 相手のターンに移行
+\end{enumerate}
+
+\subsection{状態空間}
+\label{sec:problem:state}
+
+本研究では、ゲーム状態をトークン列として表現し、
+Transformerエンコーダで処理可能な形式に変換する。
+
+\subsubsection{観測の構成}
+
+観測ベクトル$\mathbf{o}$は最大256トークンの整数列として表現される：
+\begin{equation}
+    \mathbf{o} = (o_1, o_2, \ldots, o_L), \quad o_i \in \{0, 1, \ldots, V-1\}, \quad L \leq 256
+\end{equation}
+ここで$V$は語彙サイズ（本実装では$V = 310$）である。
+
+トークン列は以下の情報を順に符号化する：
+\begin{enumerate}
+    \item \textbf{自分のバトルポケモン}: カードID、HP情報、付いているエネルギー
+    \item \textbf{自分のベンチポケモン}: 各ポケモンの情報（最大5体）
+    \item \textbf{自分の手札}: 各カードのID
+    \item \textbf{相手の公開情報}: バトルポケモン、ベンチポケモンの状態
+    \item \textbf{デッキ構成情報}: 主要カードの残り枚数
+\end{enumerate}
+
+\subsubsection{トークンの種類}
+
+表\ref{tab:tokens}にトークンIDの割り当てを示す。
+
+\begin{table}[t]
+    \centering
+    \caption{トークンIDの割り当て}
+    \label{tab:tokens}
+    \begin{tabular}{lcc}
+        \toprule
+        種別 & ID範囲 & 説明 \\
+        \midrule
+        PAD & 0 & パディング（無効トークン） \\
+        カードID & 1--299 & 各カードの一意識別子（最大300種） \\
+        数値バケット & 300--306 & HP等の数値情報（7段階） \\
+        特殊トークン & 307--309 & 区切り・マーカー用 \\
+        \bottomrule
+    \end{tabular}
+
+    \footnotesize{注: 語彙サイズは$V = \text{num\_cards} + 10 = 310$で設定。}
+\end{table}
+
+\subsubsection{数値情報のバケット化}
+
+HP等の連続値は7段階のバケットに離散化する：
+\begin{equation}
+    \text{bucket}(x) = \min\left(\left\lfloor \frac{x}{50} \right\rfloor, 6\right)
+\end{equation}
+これにより、0--49を0、50--99を1、...、300以上を6に変換する。
+
+\subsection{行動空間}
+\label{sec:problem:action}
+
+行動空間$\mathcal{A}$は256種類の離散行動で構成される。
+各ターンで選択可能な行動（合法手）は状態に依存して変化する。
+
+\subsubsection{行動の種類}
+
+表\ref{tab:actions}に行動種別とその内容を示す。
+
+\begin{table}[t]
+    \centering
+    \caption{行動種別の定義}
+    \label{tab:actions}
+    \begin{tabular}{lll}
+        \toprule
+        種別 & 内容 & 備考 \\
+        \midrule
+        PASS & ターン終了 & 常に選択可能 \\
+        ATTACK & 技を使用 & エネルギー条件を満たす場合 \\
+        RETREAT & ポケモンを逃がす & にげるコスト支払い可能な場合 \\
+        BENCH & ベンチにポケモンを出す & 手札にたねポケモンがある場合 \\
+        ATTACH\_ACTIVE & バトルポケモンにエネルギー & 1ターン1回 \\
+        ATTACH\_BENCH & ベンチポケモンにエネルギー & 1ターン1回 \\
+        EVOLVE & ポケモンを進化 & 進化先が手札にある場合 \\
+        ITEM & グッズを使用 & 手札にグッズがある場合 \\
+        SUPPORTER & サポートを使用 & 1ターン1回 \\
+        STADIUM & スタジアムを使用 & 同名でない場合 \\
+        TOOL & 道具を付ける & 道具未装備の場合 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsubsection{行動の正規化}
+
+学習の安定性のため、行動は正規順序（canonical order）でソートされる。
+具体的には、行動種別の優先度順（PASS $<$ ATTACK $<$ RETREAT $<$ ...）に並べ、
+同一種別内ではパラメータ（対象ポケモンのインデックス等）で決定的にソートする。
+
+これにより、同一の局面では常に同じ行動IDが割り当てられ、
+方策ネットワークの学習が安定する。
+
+\subsection{不完全情報の扱い}
+\label{sec:problem:imperfect}
+
+Pokemon TCGは不完全情報ゲームであり、以下の情報がプレイヤーに隠されている：
+\begin{itemize}
+    \item 相手の手札（枚数のみ既知）
+    \item 互いの山札の順序
+    \item 相手のサイドカードの内容
+\end{itemize}
+
+\subsubsection{Determinization}
+
+本研究では、MCTSのシミュレーション時にdeterminization（決定化）を適用する。
+具体的には、隠れ情報を既知の情報に基づいてサンプリングし、
+完全情報ゲームとしてシミュレーションを行う。
+
+相手の手札は、山札に残っている可能性のあるカードから
+一様ランダムにサンプリングして構成する。
+この手法はPerfect Information Monte Carlo (PIMC)として知られ、
+不完全情報ゲームへのMCTS適用における標準的なアプローチである\cite{cowling2012information}。
+
+\textbf{再サンプリング戦略}:
+本実装では、MCTSの各シミュレーション毎に独立した決定化を行う。
+具体的には、シミュレーションインデックス$i$とステップカウンタ$t$から
+一意のシード$s_i = (t \times 1000 + i) \mod 2^{31}$を生成し、
+乱数生成器を初期化した上で隠れ情報をサンプリングする。
+これにより、探索木の各シミュレーションが異なる「可能世界」を探索し、
+不完全情報に対するロバスト性を向上させる。
+
+\subsubsection{情報集合の扱い}
+
+厳密には、プレイヤーが区別できない状態の集合（情報集合）を考慮する必要があるが、
+本研究ではシミュレーション毎の再サンプリングによる近似を採用している。
+これはISMCTSの簡略版と見なすことができる。
+Information Set MCTS (ISMCTS)\cite{cowling2012information}の完全な実装は
+今後の課題である。
+
+\subsection{問題の複雑性}
+\label{sec:problem:complexity}
+
+表\ref{tab:complexity}にPokemon TCGの複雑性を他のゲームと比較して示す。
+
+\begin{table}[t]
+    \centering
+    \caption{ゲームの複雑性比較}
+    \label{tab:complexity}
+    \begin{tabular}{lccc}
+        \toprule
+        ゲーム & 状態空間 & 分岐因子 & 情報 \\
+        \midrule
+        チェス & $\sim 10^{47}$ & $\sim 35$ & 完全 \\
+        囲碁 & $\sim 10^{170}$ & $\sim 250$ & 完全 \\
+        ポーカー & $\sim 10^{14}$ & $\sim 10$ & 不完全 \\
+        Hearthstone & $\sim 10^{60}$ & $\sim 10^{18}$ & 不完全 \\
+        Pokemon TCG & $\sim 10^{50}$* & $\sim 100$* & 不完全 \\
+        \bottomrule
+    \end{tabular}
+
+    \footnotesize{*概算値。デッキ構成により大きく変動する。}
+\end{table}
+
+Pokemon TCGは、囲碁やチェスに比べて状態空間は小さいものの、
+不完全情報であること、および1ターン中に複数の行動を選択できることから、
+探索の難易度は高い。特に、メインフェイズでの行動順序の組み合わせが
+分岐因子を増大させる要因となっている。

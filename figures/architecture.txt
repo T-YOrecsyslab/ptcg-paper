@@ -1,0 +1,122 @@
+================================================================================
+                    MuZero/AlphaZero Architecture for Pokemon TCG
+================================================================================
+
+Input Observation (Token Sequence)
+    ┌─────────────────────────────────────────────────────────────────────────┐
+    │ [CLS] [Card1] [Card2] ... [CardN] [SEP] [Opp_Info] [Deck_Comp] [PAD]... │
+    │       max_seq_len = 256 tokens                                          │
+    └─────────────────────────────────────────────────────────────────────────┘
+                                        │
+                                        ▼
+    ┌─────────────────────────────────────────────────────────────────────────┐
+    │                      Token Embedding (d_model=256)                      │
+    │                   + Positional Embedding (learnable)                    │
+    └─────────────────────────────────────────────────────────────────────────┘
+                                        │
+                                        ▼
+    ┌─────────────────────────────────────────────────────────────────────────┐
+    │                     Transformer Encoder (4 layers)                      │
+    │                                                                         │
+    │   ┌──────────────────┐    ┌──────────────────┐                         │
+    │   │ Multi-Head Attn  │───▶│ Feed-Forward Net │ × 4 layers              │
+    │   │   (4 heads)      │    │   (d_model=256)  │                         │
+    │   └──────────────────┘    └──────────────────┘                         │
+    └─────────────────────────────────────────────────────────────────────────┘
+                                        │
+                                        ▼
+                            ┌───────────────────┐
+                            │  CLS Token Output │
+                            │   (d_model=256)   │
+                            └───────────────────┘
+                                        │
+                    ┌───────────────────┴───────────────────┐
+                    │                                       │
+                    ▼                                       ▼
+         ┌──────────────────┐                   ┌──────────────────┐
+         │    Policy Head   │                   │    Value Head    │
+         │                  │                   │                  │
+         │  Linear(256,256) │                   │  Linear(256,256) │
+         │  LeakyReLU       │                   │  LeakyReLU       │
+         │  Linear(256,A)   │                   │  Linear(256,64)  │
+         │                  │                   │  LeakyReLU       │
+         │  A = action_dim  │                   │  Linear(64,1)    │
+         └──────────────────┘                   └──────────────────┘
+                    │                                       │
+                    ▼                                       ▼
+         ┌──────────────────┐                   ┌──────────────────┐
+         │  Policy Logits   │                   │   State Value    │
+         │   (A actions)    │                   │   [-1, +1]       │
+         └──────────────────┘                   └──────────────────┘
+
+
+================================================================================
+                           MCTS Integration (AlphaZero-style)
+================================================================================
+
+                         ┌─────────────────────┐
+                         │    Root State       │
+                         │  (Current Game)     │
+                         └──────────┬──────────┘
+                                    │
+                    ┌───────────────┼───────────────┐
+                    │               │               │
+                    ▼               ▼               ▼
+              ┌──────────┐   ┌──────────┐   ┌──────────┐
+              │  Action  │   │  Action  │   │  Action  │
+              │    0     │   │    1     │   │   ...    │
+              │ (P,V,N)  │   │ (P,V,N)  │   │ (P,V,N)  │
+              └──────────┘   └──────────┘   └──────────┘
+
+    P = Prior probability (from Policy Head)
+    V = Value estimate (from Value Head)
+    N = Visit count
+
+    Selection: UCB = Q + c_puct * P * sqrt(N_parent) / (1 + N)
+
+    Note: Using REAL environment for simulation (AlphaZero-style),
+          not learned dynamics model (pure MuZero would use dynamics).
+
+
+================================================================================
+                              Token Layout
+================================================================================
+
+    Token ID Range          Content
+    ─────────────────────────────────────────────────────────────
+    0                       PAD token
+    1 - 289                 Card IDs (Pokemon, Energy, Trainer)
+    290 - 296               Numeric tokens (0-6 for counts)
+    297 - 301               Deck composition count tokens
+    302                     REVEALED token
+    303                     OPP_INFO token
+    304                     DECK_SEP token
+
+
+================================================================================
+                           Hyperparameters
+================================================================================
+
+    Network:
+        d_model         = 256
+        num_layers      = 4
+        nhead           = 4
+        dropout         = 0.1
+        num_cards       = 300
+        action_space    = 256
+
+    Training:
+        batch_size      = 256
+        learning_rate   = 0.0001 (Phase 3) / 0.0003 (Phase 2)
+        optimizer       = AdamW
+        weight_decay    = 1e-4
+
+    MCTS:
+        simulations     = 30-50
+        c_puct          = 1.5
+        temperature     = 1.0 (exploration) / 0.1 (evaluation)
+        dirichlet_alpha = 0.3
+        dirichlet_frac  = 0.25
+
+
+================================================================================
